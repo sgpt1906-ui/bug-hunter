@@ -48,6 +48,7 @@ func (s *Server) hostTools(ctx context.Context) ([]actool.CoreTool, map[string][
 	}
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // platform operation tools (create/edit skills/tools/MCP, for Auto)
+	tools = append(tools, s.toolHackerOne())    // read-only HackerOne Hacker API access
 	if agent.SandboxContextMissing(ctx) {
 		return tools, nil
 	}
@@ -621,6 +622,11 @@ func (s *Server) seedOrchestrationTools() {
 		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
+	// HackerOne Hacker API access (read-only): available to the agents that pick
+	// targets, check scope and avoid duplicate reports.
+	h1Tool := s.toolHackerOne()
+	h1Schema, _ := json.Marshal(h1Tool.InputSchema())
+	_ = s.m.PG().SeedTool(h1Tool.Name(), h1Tool.Description(), h1Schema, json.RawMessage(`["auto","planner","worker","pentest"]`))
 	s.refreshBuiltinToolSchemas()
 	s.seedAutoDefaultBindings()
 	s.seedAutoGoalConstraintBindings()

@@ -66,6 +66,13 @@ type Server struct {
 
 	scrubSecrets bool // drop ARTEX_PG_DSN and the API keys from the environment once read (binary only)
 
+	// HackerOne Hacker API credentials read once at startup from
+	// HACKERONE_API_USERNAME / HACKERONE_API_TOKEN (scrubbed from the environment
+	// after startup). hackeroneBaseURL is a test seam; empty uses the public API.
+	hackeroneUser    string
+	hackeroneToken   string
+	hackeroneBaseURL string
+
 	execPriv      ExecPrivilege // identity agent processes run under; zero keeps the server's own
 	isolation     IsolationStatus
 	sandboxMode   string
@@ -254,6 +261,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	for _, o := range opts {
 		o(s)
 	}
+	s.loadHackerOneConfig()
 	if s.sharedBrowserOn && s.sharedBrowserHeaded && strings.TrimSpace(os.Getenv("DISPLAY")) == "" {
 		log.Fatalf("[browser] %v", errSharedBrowserHeadedNoDisplay)
 	}

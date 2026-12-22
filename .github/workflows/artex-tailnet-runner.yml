@@ -24,6 +24,11 @@ name: artex-tailnet-runner
 #                                every new task with no chain gets these profiles
 #                                as its chain with worker rotation on
 #   ARTEX_ADMIN_PASSWORD         console password for a fresh database (>= 12 chars)
+# Optional but needed for the hackerone tool (read-only HackerOne access):
+#   HACKERONE_API_USERNAME      HackerOne username (Hacker API basic-auth user)
+#   HACKERONE_API_TOKEN         HackerOne personal API token value (account
+#                                settings -> API Token). Passed straight to the
+#                                container, never written to .env or Google Drive.
 # Optional:
 #   ARTEX_PLANNER_LLM_PROVIDER, ARTEX_PLANNER_LLM_MODEL, ARTEX_PLANNER_LLM_BASE_URL
 #   ARTEX_WORKER_LLM_PROVIDER, ARTEX_WORKER_LLM_MODEL, ARTEX_WORKER_LLM_BASE_URL
@@ -114,6 +119,9 @@ jobs:
       # passes them into the artex container (docker-compose.yml).
       ARTEX_PLANNER_API_KEYS: ${{ secrets.ARTEX_PLANNER_API_KEYS }}
       ARTEX_WORKER_API_KEYS: ${{ secrets.ARTEX_WORKER_API_KEYS }}
+      # HackerOne Hacker API access for the read-only hackerone tool.
+      HACKERONE_API_USERNAME: ${{ secrets.HACKERONE_API_USERNAME }}
+      HACKERONE_API_TOKEN: ${{ secrets.HACKERONE_API_TOKEN }}
       ARTEX_PLANNER_LLM_PROVIDER: ${{ vars.ARTEX_PLANNER_LLM_PROVIDER }}
       ARTEX_PLANNER_LLM_MODEL: ${{ vars.ARTEX_PLANNER_LLM_MODEL }}
       ARTEX_PLANNER_LLM_BASE_URL: ${{ vars.ARTEX_PLANNER_LLM_BASE_URL }}
@@ -126,6 +134,8 @@ jobs:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || vars.GDRIVE_FOLDER_ID }}
+          HACKERONE_API_USERNAME: ${{ secrets.HACKERONE_API_USERNAME }}
+          HACKERONE_API_TOKEN: ${{ secrets.HACKERONE_API_TOKEN }}
           RUN_MINUTES: ${{ inputs.run_minutes }}
           CKPT_MINUTES: ${{ inputs.checkpoint_interval_minutes }}
           TS_MODE: ${{ inputs.tailscale_mode }}
@@ -160,6 +170,14 @@ jobs:
             serve-http|serve|funnel) ;;
             *) echo "::error::tailscale_mode must be serve-http, serve or funnel"; missing=1 ;;
           esac
+          # HackerOne access is optional: without it the hackerone tool reports "not configured".
+          if [ -z "${HACKERONE_API_USERNAME:-}" ] || [ -z "${HACKERONE_API_TOKEN:-}" ] || \
+             [ "${HACKERONE_API_USERNAME#REPLACE_ME}" != "$HACKERONE_API_USERNAME" ] || \
+             [ "${HACKERONE_API_TOKEN#REPLACE_ME}" != "$HACKERONE_API_TOKEN" ]; then
+            echo "::warning::HACKERONE_API_USERNAME / HACKERONE_API_TOKEN are not set. The hackerone tool stays off."
+          else
+            echo "HackerOne credentials are present."
+          fi
           # The key pools must hold exactly 4 and 10 keys. Print counts only.
           python3 - <<'PY' || missing=1
           import os, re, sys
