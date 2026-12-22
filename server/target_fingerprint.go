@@ -20,6 +20,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/sandbox"
+	"github.com/Autumn-27/artex/techroute"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -83,6 +84,8 @@ type TargetFingerprint struct {
 	ProbeExists   map[string]bool `json:"probe_exists"`
 	CanonicalHost string          `json:"canonical_host,omitempty"`
 	Warnings      []string        `json:"warnings,omitempty"`
+	Tech          []string        `json:"tech,omitempty"`
+	TechRoute     *techroute.Plan `json:"tech_route,omitempty"`
 }
 
 func firstGoalURL(text string) string {
@@ -311,6 +314,26 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		CanonicalHost: canonicalHost,
 		Warnings:      warnings,
 	}
+	headers := make(map[string]string, len(resp.Header))
+	for k, vals := range resp.Header {
+		if len(vals) > 0 {
+			headers[strings.ToLower(k)] = strings.Join(vals, "; ")
+		}
+	}
+	fp.Tech = techroute.Detect(techroute.Signals{
+		Server:      fp.Server,
+		PoweredBy:   resp.Header.Get("X-Powered-By"),
+		ContentType: ct,
+		Title:       title,
+		Headers:     headers,
+		Cookies:     resp.Header.Values("Set-Cookie"),
+		Body:        bodyStr,
+		Links:       links,
+	})
+	if len(fp.Tech) > 0 {
+		route := techroute.Route(fp.Tech)
+		fp.TechRoute = &route
+	}
 
 	probeDesc := "probes=root-only"
 	if len(probePaths) > 0 {
@@ -319,6 +342,11 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	}
 	summary := fmt.Sprintf("Target fingerprint %s: HTTP %d (%s), title=%q, server=%q, %s",
 		sanitizedURL, fp.Status, fp.ContentType, fp.Title, fp.Server, probeDesc)
+	if fp.TechRoute != nil {
+		if line := techroute.Summary(*fp.TechRoute); line != "" {
+			summary += "; routing: " + line
+		}
+	}
 	if len(warnings) > 0 {
 		summary += "; WARNING: " + strings.Join(warnings, " | ")
 	}
@@ -326,6 +354,7 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	payload := map[string]any{
 		"subtype":     db.FactSubtypeTargetFingerprint,
 		"fingerprint": fp,
+		"tech_route":  fp.TechRoute,
 		"warnings":    warnings,
 		"summary":     summary,
 		"source":      "tool_output",

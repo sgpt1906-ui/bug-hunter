@@ -496,6 +496,10 @@ func cachePrefixEnabled() bool {
 	return true
 }
 
+// workerInstallGuidanceBlock is code-owned runtime guidance for installing
+// missing tools and skills. It carries no target data.
+const workerInstallGuidanceBlock = "\n\n[Runtime tools and skills]: If a needed tool is missing, install it with install_tool (pip, npm, apt, or a binary from GitHub/GitLab) and verify the command works. If a needed skill is missing or thin, write one with create_skill / update_skill_file; new skills become visible to worker, pentest and planner on their next run. Register reusable scripts as custom tools with create_custom_tool. Installs must stay inside task scope and allowed egress; never disable the sandbox, proxy or scope checks. In required sandbox mode, worker containers are separate from the server: install tools into your task workspace (curl into ./bin, chmod +x, add ./bin to PATH) instead of calling install_tool."
+
 // workerSystemParts splits workerSystem at the first per-intent volatile
 // segment (workerArtifactSpec(runDir)) without reordering any text:
 //   - staticPart  = body + untrustedContentTail + workerTrafficBlock
@@ -789,6 +793,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	staticPart, dynamicTail := workerSystemParts(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	dynamicTail += toolAvailabilityBlock(ctx)
+	dynamicTail += workerInstallGuidanceBlock
 	dynamicTail += frameLessonsBlock(w.lessonsBlock)
 	if w.wantConstraints() {
 		dynamicTail += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution

@@ -211,7 +211,7 @@ func renderToolAvailability(present map[string]bool) string {
 	if len(missing) > 0 {
 		b.WriteString("Not installed: ")
 		b.WriteString(strings.Join(missing, ", "))
-		b.WriteString(". Do not run these; use the installed equivalent or report the missing dependency.\n")
+		b.WriteString(". Do not run these; install one with install_tool when you need it, or use the installed equivalent or report the missing dependency.\n")
 	}
 	b.WriteString("Custom shell commands stay available for anything else.")
 	return b.String()

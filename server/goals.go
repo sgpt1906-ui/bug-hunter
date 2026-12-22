@@ -30,6 +30,10 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
+	if handle := resolveHackerOneProgram(t.HackerOneProgram, seedText); handle != "" {
+		t.HackerOneProgram = handle
+		s.attachHackerOneBrief(t, handle, seedText)
+	}
 	s.seed(t, seedText)
 	s.fingerprintTaskAsync(t, seedText)
 	if seedFirstIntent {

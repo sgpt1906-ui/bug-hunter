@@ -629,6 +629,7 @@ func (s *Server) seedOrchestrationTools() {
 	_ = s.m.PG().SeedTool(h1Tool.Name(), h1Tool.Description(), h1Schema, json.RawMessage(`["auto","planner","worker","pentest"]`))
 	s.refreshBuiltinToolSchemas()
 	s.seedAutoDefaultBindings()
+	s.seedAgentInstallBindings()
 	s.seedAutoGoalConstraintBindings()
 	s.seedPlannerDefaultBindings()
 	s.seedPlannerListAssetsBinding()
@@ -1228,6 +1229,37 @@ func (s *Server) seedAutoDefaultBindings() {
 	if err := s.m.pg.AddAgentToToolBinding("auto", keys); err != nil {
 		log.Printf("[auto] default binding failed: %v", err)
 		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// seedAgentInstallBindings gives the executor agents (planner, worker, pentest)
+// the install/authoring tools (create_skill, update_skill_file, create_custom_tool,
+// update_custom_tool, install_tool) ONCE (guarded by a settings flag), so a task
+// can install missing tools and skills at runtime. Refreshes create_skill's schema
+// because it gained the optional agents parameter.
+func (s *Server) seedAgentInstallBindings() {
+	const flag = "agent_install_bindings_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	keys := []string{"create_skill", "update_skill_file", "create_custom_tool", "update_custom_tool", "install_tool"}
+	for _, agentKey := range []string{"planner", "worker", "pentest"} {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, keys); err != nil {
+			log.Printf("[tools] %s install bindings failed: %v", agentKey, err)
+			return
+		}
+	}
+	for _, t := range s.platformTools() {
+		if t.Name() != "create_skill" {
+			continue
+		}
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
+			log.Printf("[tools] refresh create_skill schema failed: %v", err)
+			return
+		}
+		break
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 }

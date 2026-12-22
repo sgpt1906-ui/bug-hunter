@@ -28,6 +28,7 @@ func (s *Server) platformTools() []actool.CoreTool {
 		s.toolUpdateCustomTool(),
 		s.toolCreateMCP(),
 		s.toolUpdateMCP(),
+		s.toolInstallTool(),
 		s.toolSetFindingStatus(),
 		s.toolDeleteAssetsByHost(),
 	}
@@ -38,6 +39,7 @@ var platformToolKeys = []string{
 	"create_skill", "update_skill_file",
 	"create_custom_tool", "update_custom_tool",
 	"create_mcp", "update_mcp",
+	"install_tool",
 	"set_finding_status",
 	"delete_assets_by_host",
 }
@@ -200,14 +202,18 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 
 func (s *Server) toolCreateSkill() actool.CoreTool {
 	return wrTool("create_skill",
-		"Create a new skill (writes SKILL.md, agentskills.io spec). name is lowercase letters/digits/hyphens.",
+		"Create a new skill (writes SKILL.md, agentskills.io spec) and bind it to agents so they can use it. name is lowercase letters/digits/hyphens. By default the skill becomes visible to worker, pentest and planner (on their next run); pass agents to choose other agent keys.",
 		objSchema(map[string]any{
 			"name":         strParam("skill name (starts with a lowercase letter; letters/digits/hyphens)"),
 			"description":  strParam("skill description (required; what it does / when to use it)"),
 			"instructions": strParam("Markdown body instructions (optional)"),
+			"agents":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "agent keys to make the skill visible to (optional; default worker, pentest, planner)"},
 		}, "name", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct{ Name, Description, Instructions string }
+			var a struct {
+				Name, Description, Instructions string
+				Agents                          []string
+			}
 			_ = json.Unmarshal(in, &a)
 			if !validSkillName(a.Name) {
 				return actool.Errorf("invalid skill name (must start with a lowercase letter, only letters/digits/hyphens, max 64)"), nil
@@ -240,7 +246,32 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 				_ = os.RemoveAll(path)
 				return actool.Errorf(safeFSErr(err)), nil
 			}
-			return actool.Text("skill created: " + a.Name), nil
+			agents := a.Agents
+			if len(agents) == 0 {
+				agents = []string{"worker", "pentest", "planner"}
+			}
+			var bound []string
+			if s.m != nil && s.m.pg != nil {
+				for _, key := range agents {
+					key = strings.TrimSpace(key)
+					if key == "" {
+						continue
+					}
+					ag, err := s.m.pg.GetAgentByKey(key)
+					if err != nil || ag == nil {
+						continue
+					}
+					if err := s.m.pg.ToggleSkillVisibility(ag.ID, a.Name, true); err != nil {
+						return actool.Text("skill created: " + a.Name + " (warning: could not bind visibility for agent " + key + ": " + err.Error() + ")"), nil
+					}
+					bound = append(bound, key)
+				}
+			}
+			msg := "skill created: " + a.Name
+			if len(bound) > 0 {
+				msg += " (visible to agents: " + strings.Join(bound, ", ") + "; takes effect on their next run)"
+			}
+			return actool.Text(msg), nil
 		})
 }
 
