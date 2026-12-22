@@ -380,6 +380,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
 	}
+	// Seed the env-driven planner/worker key pools before the active LLM config is
+	// read, so the first applyLLM sees the pools and their settings.
+	s.seedLLMPoolsFromEnv()
 	// precedence: persisted DB config > env.
 	if cfg, ok := s.loadLLMConfig(); ok {
 		if err := s.applyLLM(cfg); err != nil {

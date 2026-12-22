@@ -1437,6 +1437,15 @@ func (m *Manager) lockCompany()   { m.companyGate() <- struct{}{} }
 func (m *Manager) unlockCompany() { <-m.companyGate() }
 
 func (m *Manager) createTaskWithContext(ctx context.Context, description, goal string, opts pgdb.TaskCreateOptions) (*Task, error) {
+	// A task created without an explicit LLM chain gets the worker key pool as
+	// its chain, with worker rotation on, so workers spread across the pool.
+	if len(opts.LLMProfileIDs) == 0 {
+		if ids := m.defaultTaskLLMProfileIDs(); len(ids) > 0 {
+			opts.LLMProfileIDs = ids
+			rotate := true
+			opts.LLMRotate = &rotate
+		}
+	}
 	if len(opts.CompanyIDs) > 0 {
 		if err := m.lockCompanyCtx(ctx); err != nil {
 			return nil, err

@@ -15,12 +15,24 @@ name: artex-tailnet-runner
 #   GDRIVE_SERVICE_ACCOUNT_JSON  Google service account key JSON (Drive API on)
 #   GDRIVE_FOLDER_ID             secret or variable: Drive folder shared with
 #                                the service account (Editor)
+# Required LLM key pools (secrets, comma or newline separated, no quotes):
+#   ARTEX_PLANNER_API_KEYS       exactly 4 API keys -> profiles planner-1..planner-4;
+#                                planner-1 is active, the 4 keys fail over (the
+#                                planner and goals agents use this pool)
+#   ARTEX_WORKER_API_KEYS        exactly 10 API keys -> profiles worker-1..worker-10;
+#                                every new task with no chain gets these profiles
+#                                as its chain with worker rotation on
 # Optional:
 #   ARTEX_ADMIN_PASSWORD         console password for a fresh database (>= 12 chars)
+#   ARTEX_PLANNER_LLM_PROVIDER, ARTEX_PLANNER_LLM_MODEL, ARTEX_PLANNER_LLM_BASE_URL
+#   ARTEX_WORKER_LLM_PROVIDER, ARTEX_WORKER_LLM_MODEL, ARTEX_WORKER_LLM_BASE_URL
+#                                (variables; empty falls back to ARTEX_LLM_*)
 #   ANTHROPIC_API_KEY, OPENAI_API_KEY, ARTEX_LLM_API_KEY (secrets)
 #   ARTEX_LLM_PROVIDER, ARTEX_LLM_MODEL, ARTEX_LLM_BASE_URL (variables)
-#   LLM values fill a fresh .env only when the .env key is empty. Profiles
-#   added in the console live in the database and come back with the restore.
+#   The pool keys are passed to the container directly from GitHub secrets and
+#   are never written to .env or saved to Google Drive. LLM values fill a fresh
+#   .env only when the .env key is empty. Profiles added in the console live in
+#   the database and come back with the restore.
 #
 # GitHub-hosted runners live at most 6 hours per job. run_minutes is capped at
 # 350. Start the workflow again to continue with the saved state.
@@ -61,6 +73,16 @@ jobs:
       RCLONE_CONFIG_GDRIVE_SCOPE: drive
       RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || vars.GDRIVE_FOLDER_ID }}
       RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_CREDENTIALS: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+      # LLM key pools. docker compose reads these from the step environment and
+      # passes them into the artex container (docker-compose.yml).
+      ARTEX_PLANNER_API_KEYS: ${{ secrets.ARTEX_PLANNER_API_KEYS }}
+      ARTEX_WORKER_API_KEYS: ${{ secrets.ARTEX_WORKER_API_KEYS }}
+      ARTEX_PLANNER_LLM_PROVIDER: ${{ vars.ARTEX_PLANNER_LLM_PROVIDER }}
+      ARTEX_PLANNER_LLM_MODEL: ${{ vars.ARTEX_PLANNER_LLM_MODEL }}
+      ARTEX_PLANNER_LLM_BASE_URL: ${{ vars.ARTEX_PLANNER_LLM_BASE_URL }}
+      ARTEX_WORKER_LLM_PROVIDER: ${{ vars.ARTEX_WORKER_LLM_PROVIDER }}
+      ARTEX_WORKER_LLM_MODEL: ${{ vars.ARTEX_WORKER_LLM_MODEL }}
+      ARTEX_WORKER_LLM_BASE_URL: ${{ vars.ARTEX_WORKER_LLM_BASE_URL }}
     steps:
       - name: Check required secrets
         env:
@@ -75,6 +97,23 @@ jobs:
               missing=1
             fi
           done
+          # The key pools must hold exactly 4 and 10 keys. Print counts only.
+          python3 - <<'PY' || missing=1
+          import os, re, sys
+          def check(name, want):
+              raw = os.environ.get(name, "")
+              keys = []
+              for k in re.split(r"[\s,]+", raw.strip()):
+                  if k and k not in keys:
+                      keys.append(k)
+              if len(keys) != want:
+                  print(f"::error::{name} must hold {want} keys; got {len(keys)}. Add it under Settings -> Secrets and variables -> Actions.")
+                  return True
+              print(f"{name}: {len(keys)} keys")
+              return False
+          bad = check("ARTEX_PLANNER_API_KEYS", 4) | check("ARTEX_WORKER_API_KEYS", 10)
+          sys.exit(1 if bad else 0)
+          PY
           exit "$missing"
 
       - name: Checkout ARTEX
@@ -233,6 +272,15 @@ jobs:
             echo "::error::ARTEX did not become ready"
             docker compose logs --tail=80 artex | sed '/Setup token/d'
             exit 1
+          fi
+          # Show the env-driven key pool result and fail when a pool was not applied.
+          if [ -n "${ARTEX_PLANNER_API_KEYS:-}${ARTEX_WORKER_API_KEYS:-}" ]; then
+            pool_log="$(docker compose logs artex 2>&1 | grep '\[llm-pool\]' || true)"
+            printf '%s\n' "$pool_log"
+            if printf '%s' "$pool_log" | grep -Eq 'not applied|failed'; then
+              echo "::error::An LLM key pool was not applied. Check the [llm-pool] log lines above."
+              exit 1
+            fi
           fi
           curl -fsS http://127.0.0.1:8787/api/health; echo
           status="$(curl -fsS http://127.0.0.1:8787/api/auth/status)"
