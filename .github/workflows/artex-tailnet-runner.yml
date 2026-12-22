@@ -97,6 +97,12 @@ jobs:
               missing=1
             fi
           done
+          # Refuse the placeholder values so an unset secret cannot start a run.
+          for v in TAILSCALE_AUTHKEY GDRIVE_SERVICE_ACCOUNT_JSON GDRIVE_FOLDER_ID; do
+            case "${!v:-}" in
+              REPLACE_ME*) echo "::error::$v is still the placeholder value. Set its real value."; missing=1 ;;
+            esac
+          done
           # The key pools must hold exactly 4 and 10 keys. Print counts only.
           python3 - <<'PY' || missing=1
           import os, re, sys
