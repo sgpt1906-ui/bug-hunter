@@ -23,8 +23,8 @@ name: artex-tailnet-runner
 #   ARTEX_WORKER_API_KEYS        exactly 10 API keys -> profiles worker-1..worker-10;
 #                                every new task with no chain gets these profiles
 #                                as its chain with worker rotation on
-# Optional:
 #   ARTEX_ADMIN_PASSWORD         console password for a fresh database (>= 12 chars)
+# Optional:
 #   ARTEX_PLANNER_LLM_PROVIDER, ARTEX_PLANNER_LLM_MODEL, ARTEX_PLANNER_LLM_BASE_URL
 #   ARTEX_WORKER_LLM_PROVIDER, ARTEX_WORKER_LLM_MODEL, ARTEX_WORKER_LLM_BASE_URL
 #                                (variables; empty falls back to ARTEX_LLM_*)
@@ -439,6 +439,9 @@ jobs:
               echo "::error::Fresh ARTEX database. Add the repository secret ARTEX_ADMIN_PASSWORD (at least 12 characters) so the workflow can claim the console."
               exit 1
             fi
+            case "$ARTEX_ADMIN_PASSWORD" in
+              REPLACE_ME*) echo "::error::ARTEX_ADMIN_PASSWORD is still the placeholder value. Set a real password (at least 12 characters)."; exit 1 ;;
+            esac
             SETUP_TOKEN="$token" python3 -c 'import json,os; print(json.dumps({"password": os.environ["ARTEX_ADMIN_PASSWORD"], "setup_token": os.environ["SETUP_TOKEN"]}))' > "$RUNNER_TEMP/auth-init.json"
             code="$(curl -sS -o "$RUNNER_TEMP/auth-init.out" -w '%{http_code}' \
               -X POST http://127.0.0.1:8787/api/auth/init \
