@@ -16,13 +16,25 @@ name: artex-tailnet-runner
 #   GDRIVE_SERVICE_ACCOUNT_JSON  Google service account key JSON (Drive API on)
 #   GDRIVE_FOLDER_ID             secret or variable: Drive folder shared with
 #                                the service account (Editor)
-# Required LLM key pools (secrets, comma or newline separated, no quotes):
-#   ARTEX_PLANNER_API_KEYS       exactly 4 API keys -> profiles planner-1..planner-4;
-#                                planner-1 is active, the 4 keys fail over (the
-#                                planner and goals agents use this pool)
-#   ARTEX_WORKER_API_KEYS        exactly 10 API keys -> profiles worker-1..worker-10;
-#                                every new task with no chain gets these profiles
-#                                as its chain with worker rotation on
+# Required LLM key pools (secrets, comma or newline separated, no quotes).
+# Each entry is provider:model:key, for example
+#   numes:openai/gpt-6-air:KEY   sandbase:anthropic/claude-sonnet-5.6:KEY
+#   tokenharbour:claude-sonnet-5.6:KEY
+# Built-in providers (OpenAI-compatible): numes, tokenharbour (or tokenharbor),
+# sandbase. Add more providers in the variable ARTEX_LLM_PROVIDERS, a JSON
+# object such as {"gw":{"base_url":"https://gw.example/v1","format":"openai"}}.
+#   ARTEX_PLANNER_API_KEYS       planner keys -> profiles planner-1..N;
+#                                planner-1 is active, then the N keys fail over
+#                                (the planner and goals agents use this pool).
+#                                Default reasoning: high.
+#   ARTEX_PLANNER_FALLBACK_API_KEYS (optional) fallback keys -> profiles
+#                                planner-fallback-1..N, in the same failover
+#                                chain below every planner-N.
+#   ARTEX_WORKER_API_KEYS        worker keys -> profiles worker-1..M (kept out
+#                                of the planner chain); every new task with no
+#                                chain gets these profiles as its chain with
+#                                worker rotation on, so requests rotate over all
+#                                worker keys. Default reasoning: none (off).
 #   ARTEX_ADMIN_PASSWORD         console password for a fresh database (>= 12 chars)
 # Optional but needed for the hackerone tool (read-only HackerOne access):
 #   HACKERONE_API_USERNAME      HackerOne username (Hacker API basic-auth user)
@@ -30,9 +42,11 @@ name: artex-tailnet-runner
 #                                settings -> API Token). Passed straight to the
 #                                container, never written to .env or Google Drive.
 # Optional:
-#   ARTEX_PLANNER_LLM_PROVIDER, ARTEX_PLANNER_LLM_MODEL, ARTEX_PLANNER_LLM_BASE_URL
-#   ARTEX_WORKER_LLM_PROVIDER, ARTEX_WORKER_LLM_MODEL, ARTEX_WORKER_LLM_BASE_URL
-#                                (variables; empty falls back to ARTEX_LLM_*)
+#   ARTEX_LLM_PROVIDERS          variable: JSON object of extra or override
+#                                providers (base_url, format)
+#   ARTEX_PLANNER_REASONING_EFFORT, ARTEX_PLANNER_FALLBACK_REASONING_EFFORT,
+#   ARTEX_WORKER_REASONING_EFFORT (variables; default high / high / none; off
+#                                omits the reasoning field)
 #   ANTHROPIC_API_KEY, OPENAI_API_KEY, ARTEX_LLM_API_KEY (secrets)
 #   ARTEX_LLM_PROVIDER, ARTEX_LLM_MODEL, ARTEX_LLM_BASE_URL (variables)
 #   The pool keys are passed to the container directly from GitHub secrets and
@@ -109,17 +123,17 @@ jobs:
       RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_CREDENTIALS: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
       # LLM key pools. docker compose reads these from the step environment and
       # passes them into the artex container (docker-compose.yml).
+      ARTEX_LLM_PROVIDERS: ${{ vars.ARTEX_LLM_PROVIDERS }}
       ARTEX_PLANNER_API_KEYS: ${{ secrets.ARTEX_PLANNER_API_KEYS }}
+      ARTEX_PLANNER_FALLBACK_API_KEYS: ${{ secrets.ARTEX_PLANNER_FALLBACK_API_KEYS }}
       ARTEX_WORKER_API_KEYS: ${{ secrets.ARTEX_WORKER_API_KEYS }}
+      ARTEX_PLANNER_REASONING_EFFORT: ${{ vars.ARTEX_PLANNER_REASONING_EFFORT }}
+      ARTEX_PLANNER_FALLBACK_REASONING_EFFORT: ${{ vars.ARTEX_PLANNER_FALLBACK_REASONING_EFFORT }}
+      ARTEX_WORKER_REASONING_EFFORT: ${{ vars.ARTEX_WORKER_REASONING_EFFORT }}
       # HackerOne Hacker API access for the read-only hackerone tool.
       HACKERONE_API_USERNAME: ${{ secrets.HACKERONE_API_USERNAME }}
       HACKERONE_API_TOKEN: ${{ secrets.HACKERONE_API_TOKEN }}
-      ARTEX_PLANNER_LLM_PROVIDER: ${{ vars.ARTEX_PLANNER_LLM_PROVIDER }}
-      ARTEX_PLANNER_LLM_MODEL: ${{ vars.ARTEX_PLANNER_LLM_MODEL }}
-      ARTEX_PLANNER_LLM_BASE_URL: ${{ vars.ARTEX_PLANNER_LLM_BASE_URL }}
-      ARTEX_WORKER_LLM_PROVIDER: ${{ vars.ARTEX_WORKER_LLM_PROVIDER }}
-      ARTEX_WORKER_LLM_MODEL: ${{ vars.ARTEX_WORKER_LLM_MODEL }}
-      ARTEX_WORKER_LLM_BASE_URL: ${{ vars.ARTEX_WORKER_LLM_BASE_URL }}
+
     steps:
       - name: Check required secrets and inputs
         env:
@@ -128,6 +142,10 @@ jobs:
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || vars.GDRIVE_FOLDER_ID }}
           HACKERONE_API_USERNAME: ${{ secrets.HACKERONE_API_USERNAME }}
           HACKERONE_API_TOKEN: ${{ secrets.HACKERONE_API_TOKEN }}
+          ARTEX_LLM_PROVIDERS: ${{ vars.ARTEX_LLM_PROVIDERS }}
+          ARTEX_PLANNER_API_KEYS: ${{ secrets.ARTEX_PLANNER_API_KEYS }}
+          ARTEX_PLANNER_FALLBACK_API_KEYS: ${{ secrets.ARTEX_PLANNER_FALLBACK_API_KEYS }}
+          ARTEX_WORKER_API_KEYS: ${{ secrets.ARTEX_WORKER_API_KEYS }}
           RUN_MINUTES: ${{ inputs.run_minutes }}
           CKPT_MINUTES: ${{ inputs.checkpoint_interval_minutes }}
         run: |
@@ -165,21 +183,61 @@ jobs:
           else
             echo "HackerOne credentials are present."
           fi
-          # The key pools must hold exactly 4 and 10 keys. Print counts only.
+          # Each pool entry is provider:model:key. Print provider counts only.
           python3 - <<'PY' || missing=1
-          import os, re, sys
-          def check(name, want):
-              raw = os.environ.get(name, "")
-              keys = []
-              for k in re.split(r"[\s,]+", raw.strip()):
-                  if k and k not in keys:
-                      keys.append(k)
-              if len(keys) != want:
-                  print(f"::error::{name} must hold {want} keys; got {len(keys)}. Add it under Settings -> Secrets and variables -> Actions.")
-                  return True
-              print(f"{name}: {len(keys)} keys")
+          import json, os, re, sys
+          providers = {"numes", "tokenharbour", "tokenharbor", "sandbase"}
+          bad = False
+          rawprov = os.environ.get("ARTEX_LLM_PROVIDERS", "").strip()
+          if rawprov:
+              if rawprov.startswith("REPLACE_ME"):
+                  print("::error::ARTEX_LLM_PROVIDERS is still the placeholder value.")
+                  bad = True
+              else:
+                  try:
+                      cfg = json.loads(rawprov)
+                      if not isinstance(cfg, dict):
+                          raise ValueError("must be a JSON object")
+                      for name, p in cfg.items():
+                          if not isinstance(p, dict) or not str(p.get("base_url", "")).strip():
+                              raise ValueError(f"provider {name} needs base_url")
+                          providers.add(str(name).lower())
+                  except Exception as e:
+                      print(f"::error::ARTEX_LLM_PROVIDERS is not valid provider JSON: {e}")
+                      bad = True
+          def check(name, required):
+              raw = os.environ.get(name, "").strip()
+              if not required and raw.startswith("REPLACE_ME"):
+                  print(f"{name}: placeholder left, pool stays off")
+                  return False
+              entries = [e for e in re.split(r"[\s,]+", raw) if e]
+              if not entries:
+                  if required:
+                      print(f"::error::{name} is empty. Add it under Settings -> Secrets and variables -> Actions.")
+                      return True
+                  return False
+              seen = set()
+              counts = {}
+              for e in entries:
+                  parts = e.split(":", 2)
+                  if len(parts) != 3 or not all(p.strip() for p in parts):
+                      print(f"::error::{name}: every entry must be provider:model:key.")
+                      return True
+                  if any(p.strip().startswith("REPLACE_ME") for p in parts):
+                      print(f"::error::{name} still has the REPLACE_ME placeholder.")
+                      return True
+                  prov = parts[0].strip().lower()
+                  if prov not in providers:
+                      print(f"::error::{name}: unknown provider {prov!r}; add it to ARTEX_LLM_PROVIDERS.")
+                      return True
+                  if e in seen:
+                      continue
+                  seen.add(e)
+                  counts[prov] = counts.get(prov, 0) + 1
+              summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+              print(f"{name}: {len(seen)} keys ({summary})")
               return False
-          bad = check("ARTEX_PLANNER_API_KEYS", 4) | check("ARTEX_WORKER_API_KEYS", 10)
+          bad = check("ARTEX_PLANNER_API_KEYS", True) | check("ARTEX_PLANNER_FALLBACK_API_KEYS", False) | check("ARTEX_WORKER_API_KEYS", True) | bad
           sys.exit(1 if bad else 0)
           PY
           exit "$missing"
