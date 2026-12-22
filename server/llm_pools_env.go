@@ -15,9 +15,10 @@ import (
 // Env-driven LLM key pools.
 //
 // Each key list holds entries in the form provider:model:key, separated by
-// commas, spaces or newlines. The key is the last field, so it may contain
-// colons; the model is the middle field (for example openai/gpt-6-air, a model
-// ID with a slash is fine). Duplicate entries are dropped, order is kept.
+// commas, spaces or newlines. The provider ends at the first colon and the key
+// starts after the last colon, so the model may contain colons (for example
+// deepseek/deepseek-v4.1-flash:free) and slashes. The key must not contain a
+// colon. Duplicate entries are dropped, order is kept.
 //
 // Provider definitions are built in for the three default gateways (all
 // OpenAI-compatible Chat Completions):
@@ -172,13 +173,17 @@ func parsePoolEntries(envName, raw string) ([]poolKey, error) {
 		if f == "" {
 			continue
 		}
-		parts := strings.SplitN(f, ":", 3)
-		if len(parts) != 3 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" || strings.TrimSpace(parts[2]) == "" {
+		first := strings.Index(f, ":")
+		last := strings.LastIndex(f, ":")
+		if first <= 0 || last <= first {
 			return nil, fmt.Errorf("%s: entry must be provider:model:key", envName)
 		}
-		provider := strings.ToLower(strings.TrimSpace(parts[0]))
-		model := strings.TrimSpace(parts[1])
-		key := strings.TrimSpace(parts[2])
+		provider := strings.ToLower(strings.TrimSpace(f[:first]))
+		model := strings.TrimSpace(f[first+1 : last])
+		key := strings.TrimSpace(f[last+1:])
+		if provider == "" || model == "" || key == "" {
+			return nil, fmt.Errorf("%s: entry must be provider:model:key", envName)
+		}
 		if strings.HasPrefix(provider, "REPLACE_ME") || strings.HasPrefix(model, "REPLACE_ME") || strings.HasPrefix(key, "REPLACE_ME") {
 			return nil, fmt.Errorf("%s still has the REPLACE_ME placeholder", envName)
 		}

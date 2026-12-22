@@ -18,8 +18,10 @@ name: artex-tailnet-runner
 #                                the service account (Editor)
 # Required LLM key pools (secrets, comma or newline separated, no quotes).
 # Each entry is provider:model:key, for example
-#   numes:openai/gpt-6-air:KEY   sandbase:anthropic/claude-sonnet-5.6:KEY
-#   tokenharbour:claude-sonnet-5.6:KEY
+#   numes:deepseek/deepseek-v4.1-flash:free:KEY
+#   sandbase:deepseek/deepseek-v4.1-flash:free:KEY
+#   tokenharbour:deepseek-v4.1-flash:free:KEY
+# A model ID may contain ':' (like ':free'); the key must not contain ':'.
 # Built-in providers (OpenAI-compatible): numes, tokenharbour (or tokenharbor),
 # sandbase. Add more providers in the variable ARTEX_LLM_PROVIDERS, a JSON
 # object such as {"gw":{"base_url":"https://gw.example/v1","format":"openai"}}.

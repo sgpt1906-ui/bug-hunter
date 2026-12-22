@@ -10,9 +10,9 @@ import (
 
 func TestParsePoolEntriesFormat(t *testing.T) {
 	raw := `
-	numes:openai/gpt-6-air:key-1
-	tokenharbour:claude-sonnet-5.6:thk_live:with:colons, sandbase:anthropic/claude-sonnet-5.6:sb-1
-	numes:openai/gpt-6-air:key-1
+	numes:deepseek/deepseek-v4.1-flash:free:key-1
+	tokenharbour:deepseek-v4.1-flash:free:thk_live_key, sandbase:deepseek/deepseek-v4.1-flash:free:sb-1
+	numes:deepseek/deepseek-v4.1-flash:free:key-1
 	`
 	got, err := parsePoolEntries("TEST_POOL", raw)
 	if err != nil {
@@ -21,13 +21,13 @@ func TestParsePoolEntriesFormat(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("entries=%d, want 3 (duplicate dropped): %+v", len(got), got)
 	}
-	if got[0].Provider != "numes" || got[0].Model != "openai/gpt-6-air" || got[0].Key != "key-1" {
+	if got[0].Provider != "numes" || got[0].Model != "deepseek/deepseek-v4.1-flash:free" || got[0].Key != "key-1" {
 		t.Fatalf("entry 0 = %+v", got[0])
 	}
-	if got[1].Provider != "tokenharbour" || got[1].Model != "claude-sonnet-5.6" || got[1].Key != "thk_live:with:colons" {
+	if got[1].Provider != "tokenharbour" || got[1].Model != "deepseek-v4.1-flash:free" || got[1].Key != "thk_live_key" {
 		t.Fatalf("entry 1 = %+v", got[1])
 	}
-	if got[2].Provider != "sandbase" || got[2].Model != "anthropic/claude-sonnet-5.6" || got[2].Key != "sb-1" {
+	if got[2].Provider != "sandbase" || got[2].Model != "deepseek/deepseek-v4.1-flash:free" || got[2].Key != "sb-1" {
 		t.Fatalf("entry 2 = %+v", got[2])
 	}
 }
@@ -37,6 +37,7 @@ func TestParsePoolEntriesRejectsBadInput(t *testing.T) {
 		"just-a-key",
 		"numes:openai/gpt-6-air",
 		"numes::key",
+		"numes:model:",
 		"numes:model:REPLACE_ME",
 	} {
 		if got, err := parsePoolEntries("TEST_POOL", raw); err == nil {
