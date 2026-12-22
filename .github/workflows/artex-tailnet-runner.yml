@@ -2,13 +2,14 @@ name: artex-tailnet-runner
 
 # Starts an ephemeral ARTEX stack on a GitHub-hosted runner:
 #   * Tailscale: the runner joins the tailnet and publishes the ARTEX console
-#     with `tailscale serve` (HTTPS on the runner's ts.net name).
+#     with `tailscale serve` or `tailscale funnel`.
 #   * Tools: every tool ARTEX uses (nuclei, httpx, subfinder, katana, ffuf,
 #     dalfox, sqlmap, bbot, Playwright/Chromium, nmap, hydra, ...) is baked into
 #     the images built from this checkout by Dockerfile and Dockerfile.worker.
 #   * Persistence: Google Drive (rclone) keeps data/, keys/, skills/, .env and a
-#     PostgreSQL dump. State is saved every 10 minutes, on exit and on
-#     cancellation, and is restored by the next run.
+#     PostgreSQL dump. State is saved every checkpoint_interval_minutes (default
+#     10), on exit and on stop signal, with history copies before `latest` is
+#     replaced. The next run restores it.
 #
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
 #   TAILSCALE_AUTHKEY            Tailscale auth key: ephemeral, reusable, tagged
@@ -34,8 +35,20 @@ name: artex-tailnet-runner
 #   .env only when the .env key is empty. Profiles added in the console live in
 #   the database and come back with the restore.
 #
+# Stop a live run early: Actions -> "artex-stop-save" -> Run workflow. The live
+# run sees the stop marker in Drive within about 30 seconds and saves.
+#
+# Safety:
+#   * Only the repository owner (or the Actions bot), on main, can start a run.
+#   * A restore error fails the run; it never starts clean by accident.
+#   * An empty database needs confirm_fresh_install = true.
+#   * Final save is skipped if restore did not complete cleanly.
+#   * The tailnet URL is masked in logs and left out of the summary by default,
+#     because this repository is public.
+#
 # GitHub-hosted runners live at most 6 hours per job. run_minutes is capped at
-# 350. Start the workflow again to continue with the saved state.
+# 350, and the session ends by 345 minutes after run start to leave time for the
+# final save. Start the workflow again to continue with the saved state.
 
 on:
   workflow_dispatch:
@@ -52,6 +65,26 @@ on:
         description: "Restore the last ARTEX state from Google Drive"
         default: true
         type: boolean
+      checkpoint_interval_minutes:
+        description: "Minutes between Google Drive checkpoints (1-120)"
+        default: "10"
+        type: string
+      confirm_fresh_install:
+        description: "Allow starting with an empty database (no Drive restore, or no saved state yet)"
+        default: false
+        type: boolean
+      tailscale_mode:
+        description: "Tailscale exposure: serve-http (tailnet HTTP), serve (tailnet HTTPS), funnel (public HTTPS)"
+        default: "serve-http"
+        type: choice
+        options:
+          - serve-http
+          - serve
+          - funnel
+      show_url_in_summary:
+        description: "Print the console URL in the run summary (leave off on a public repo)"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -64,6 +97,10 @@ concurrency:
 
 jobs:
   artex:
+    if: >-
+      github.repository == 'sgpt1906-ui/bug-hunter' &&
+      (github.actor == github.repository_owner || github.actor == 'github-actions[bot]') &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -84,12 +121,16 @@ jobs:
       ARTEX_WORKER_LLM_MODEL: ${{ vars.ARTEX_WORKER_LLM_MODEL }}
       ARTEX_WORKER_LLM_BASE_URL: ${{ vars.ARTEX_WORKER_LLM_BASE_URL }}
     steps:
-      - name: Check required secrets
+      - name: Check required secrets and inputs
         env:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || vars.GDRIVE_FOLDER_ID }}
+          RUN_MINUTES: ${{ inputs.run_minutes }}
+          CKPT_MINUTES: ${{ inputs.checkpoint_interval_minutes }}
+          TS_MODE: ${{ inputs.tailscale_mode }}
         run: |
+          date +%s > /tmp/artex-run-start-ts
           missing=0
           for v in TAILSCALE_AUTHKEY GDRIVE_SERVICE_ACCOUNT_JSON GDRIVE_FOLDER_ID; do
             if [ -z "${!v:-}" ]; then
@@ -103,6 +144,22 @@ jobs:
               REPLACE_ME*) echo "::error::$v is still the placeholder value. Set its real value."; missing=1 ;;
             esac
           done
+          case "$RUN_MINUTES" in
+            ''|*[!0-9]*) echo "::error::run_minutes must be a number"; missing=1 ;;
+            *) if [ "$RUN_MINUTES" -lt 1 ] || [ "$RUN_MINUTES" -gt 350 ]; then
+                 echo "::error::run_minutes must be 1..350"; missing=1
+               fi ;;
+          esac
+          case "$CKPT_MINUTES" in
+            ''|*[!0-9]*) echo "::error::checkpoint_interval_minutes must be a number"; missing=1 ;;
+            *) if [ "$CKPT_MINUTES" -lt 1 ] || [ "$CKPT_MINUTES" -gt 120 ]; then
+                 echo "::error::checkpoint_interval_minutes must be 1..120"; missing=1
+               fi ;;
+          esac
+          case "$TS_MODE" in
+            serve-http|serve|funnel) ;;
+            *) echo "::error::tailscale_mode must be serve-http, serve or funnel"; missing=1 ;;
+          esac
           # The key pools must hold exactly 4 and 10 keys. Print counts only.
           python3 - <<'PY' || missing=1
           import os, re, sys
@@ -127,6 +184,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Free disk space
         run: |
@@ -159,30 +217,109 @@ jobs:
         run: |
           set -euo pipefail
           sudo tailscale up --authkey "$TS_AUTHKEY" --hostname "$TS_HOSTNAME" \
-            --accept-dns=false --timeout=120s
+            --ssh=false --timeout=120s
           TS_NAME="$(tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//')"
-          echo "Tailscale node: $TS_NAME"
-          echo "TS_URL=https://$TS_NAME" >> "$GITHUB_ENV"
+          if [ -z "$TS_NAME" ] || [ "$TS_NAME" = "null" ]; then
+            echo "::error::Tailscale node name is empty after join"
+            exit 1
+          fi
+          echo "::add-mask::$TS_NAME"
+          echo "TS_NAME=$TS_NAME" >> "$GITHUB_ENV"
 
       - name: Restore ARTEX state from Google Drive
-        if: ${{ inputs.restore }}
+        env:
+          CONFIRM_FRESH: ${{ inputs.confirm_fresh_install }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           RESTORE_DIR="$BACKUP_DIR/restore"
-          rm -rf "$RESTORE_DIR"
-          mkdir -p "$RESTORE_DIR"
-          if ! rclone copy "gdrive:latest" "$RESTORE_DIR" --fast-list --retries 3; then
-            echo "No saved state in Google Drive yet; starting clean."
+          run_start="$(cat /tmp/artex-run-start-ts 2>/dev/null || date +%s)"
+          deadline=$(( run_start + 3000 ))
+          ok=0
+          for attempt in 1 2 3; do
+            now=$(date +%s)
+            budget=$(( deadline - now ))
+            if [ "$budget" -le 60 ]; then
+              echo "Restore time budget is used up."
+              break
+            fi
+            echo "Restore check (attempt $attempt, ${budget}s budget)..."
+            rm -rf "$RESTORE_DIR"
+            mkdir -p "$RESTORE_DIR"
+            err="$RUNNER_TEMP/rclone-ls.err"
+            if timeout --kill-after=10 "$budget" rclone lsf --files-only gdrive:latest > "$RUNNER_TEMP/rclone-ls.txt" 2> "$err"; then
+              if [ -s "$RUNNER_TEMP/rclone-ls.txt" ]; then
+                has_state=1
+              else
+                has_state=0
+              fi
+            elif grep -qi 'directory not found' "$err"; then
+              has_state=0
+            else
+              echo "::warning::Could not list Google Drive state: $(tail -n 1 "$err")"
+              sleep 10
+              continue
+            fi
+            if [ "$has_state" = 0 ]; then
+              if [ "$CONFIRM_FRESH" = "true" ]; then
+                echo "Google Drive has no saved state. Starting a fresh install (confirmed)."
+                ok=1
+                break
+              fi
+              echo "::error::Google Drive has no saved state. Tick confirm_fresh_install to start with an empty database."
+              exit 1
+            fi
+            if [ "$RESTORE" != "true" ]; then
+              if [ "$CONFIRM_FRESH" = "true" ]; then
+                echo "Restore is off. Starting fresh and leaving the saved state in Google Drive (confirmed)."
+                ok=1
+                break
+              fi
+              echo "::error::Google Drive has saved state. Set restore=true, or tick confirm_fresh_install to start fresh."
+              exit 1
+            fi
+            if ! timeout --kill-after=10 "$budget" rclone copy gdrive:latest "$RESTORE_DIR" --fast-list --retries 3; then
+              echo "::warning::Downloading saved state failed (attempt $attempt)."
+              sleep 10
+              continue
+            fi
+            if [ ! -f "$RESTORE_DIR/state.tar.zst" ] && [ ! -f "$RESTORE_DIR/db.sql.gz" ]; then
+              echo "::warning::Saved state has no db.sql.gz and no state.tar.zst (attempt $attempt)."
+              sleep 10
+              continue
+            fi
+            if [ -f "$RESTORE_DIR/db.sql.gz" ] && ! gzip -t "$RESTORE_DIR/db.sql.gz"; then
+              echo "::warning::db.sql.gz is corrupt (attempt $attempt)."
+              sleep 10
+              continue
+            fi
+            if [ -f "$RESTORE_DIR/state.tar.zst" ]; then
+              if ! zstd -tq "$RESTORE_DIR/state.tar.zst"; then
+                echo "::warning::state.tar.zst is corrupt (attempt $attempt)."
+                sleep 10
+                continue
+              fi
+              if ! sudo tar -I zstd -xpf "$RESTORE_DIR/state.tar.zst" -C .; then
+                echo "::warning::Extracting state.tar.zst failed (attempt $attempt)."
+                sleep 10
+                continue
+              fi
+            fi
+            if [ -f .env ]; then
+              sudo chown "$(id -u):$(id -g)" .env
+              chmod 600 .env
+            fi
+            echo "Restored state from Google Drive (database: $([ -f "$RESTORE_DIR/db.sql.gz" ] && echo yes || echo no), files: $([ -f "$RESTORE_DIR/state.tar.zst" ] && echo yes || echo no))."
+            ok=1
+            break
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error::Restore from Google Drive failed. The run stops here; no state is overwritten."
+            exit 1
           fi
-          if [ -f "$RESTORE_DIR/state.tar.zst" ]; then
-            sudo tar -I zstd -xpf "$RESTORE_DIR/state.tar.zst" -C .
-            echo "Restored data/, keys/, skills/ and .env from Google Drive."
-          fi
-          if [ -f .env ]; then
-            sudo chown "$(id -u):$(id -g)" .env
-            chmod 600 .env
-          fi
-          ls -l "$RESTORE_DIR"
+          # Only a clean restore (or a confirmed fresh start) allows the final save.
+          touch /tmp/artex-restore-ok
+          # Clear any old stop signal so this run is not stopped at once.
+          timeout 60 rclone deletefile gdrive:control/stop-requested >/dev/null 2>&1 || true
 
       - name: Prepare .env
         env:
@@ -222,7 +359,7 @@ jobs:
           # Fill LLM settings from repository secrets/variables while they are empty.
           for key in ANTHROPIC_API_KEY OPENAI_API_KEY ARTEX_LLM_API_KEY ARTEX_LLM_PROVIDER ARTEX_LLM_MODEL ARTEX_LLM_BASE_URL; do
             val="${!key:-}"
-            if [ -n "$val" ] && ! grep -q "^$key=.\+" .env; then
+            if [ -n "$val" ] && ! grep -q "^$key=.\\+" .env; then
               set_env "$key" "$val"
             fi
           done
@@ -250,7 +387,7 @@ jobs:
             sleep 2
           done
           DB_DUMP="$BACKUP_DIR/restore/db.sql.gz"
-          if [ "${RESTORE:-false}" = "true" ] && [ -f "$DB_DUMP" ]; then
+          if [ -f /tmp/artex-restore-ok ] && [ -f "$DB_DUMP" ]; then
             gunzip -c "$DB_DUMP" | docker compose exec -T postgres \
               sh -c 'exec psql -q -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
               >/dev/null
@@ -320,51 +457,169 @@ jobs:
           fi
 
       - name: Publish the console on Tailscale
+        env:
+          TS_MODE: ${{ inputs.tailscale_mode }}
+          SHOW_URL: ${{ inputs.show_url_in_summary }}
         run: |
           set -euo pipefail
-          sudo tailscale serve --bg 8787
-          for _ in $(seq 1 20); do
-            if curl -fsS "$TS_URL/api/health" >/dev/null 2>&1; then
-              break
-            fi
-            sleep 3
-          done
+          UPSTREAM="http://127.0.0.1:8787"
+          wait_health() {
+            local url="$1"
+            for _ in $(seq 1 30); do
+              if curl -fsS --max-time 10 "$url/api/health" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 3
+            done
+            return 1
+          }
+          publish_https() {
+            sudo tailscale serve reset >/dev/null 2>&1 || true
+            sudo tailscale serve --bg "$UPSTREAM"
+            TS_URL="https://$TS_NAME"
+          }
+          publish_http() {
+            sudo tailscale serve reset >/dev/null 2>&1 || true
+            sudo tailscale serve --bg --http=80 "$UPSTREAM"
+            TS_URL="http://$TS_NAME"
+          }
+          case "$TS_MODE" in
+            serve-http)
+              if ! publish_http; then
+                echo "::error::tailscale serve --http=80 failed"
+                exit 1
+              fi
+              ;;
+            serve)
+              if ! publish_https; then
+                echo "Tailscale HTTPS serve failed; falling back to tailnet HTTP."
+                publish_http
+              elif ! wait_health "$TS_URL"; then
+                echo "Tailscale HTTPS URL did not answer (certificate or proxy issue); falling back to tailnet HTTP."
+                publish_http
+              fi
+              ;;
+            funnel)
+              sudo tailscale serve reset >/dev/null 2>&1 || true
+              sudo tailscale funnel --bg "$UPSTREAM"
+              TS_URL="https://$TS_NAME"
+              ;;
+          esac
+          if ! wait_health "$TS_URL"; then
+            echo "::error::Console URL did not answer after publishing (mode=$TS_MODE). Private URL withheld."
+            sudo tailscale serve status 2>/dev/null | sed "s/$TS_NAME/<host>/g" || true
+            exit 1
+          fi
+          if [ "$SHOW_URL" != "true" ]; then
+            echo "::add-mask::$TS_URL"
+          fi
+          echo "TS_URL=$TS_URL" >> "$GITHUB_ENV"
+          # Save a pointer to the URL in Drive so the owner can read it without the log.
+          printf '%s\n' "$TS_URL" > "$RUNNER_TEMP/current-url.txt"
+          timeout 60 rclone copyto "$RUNNER_TEMP/current-url.txt" gdrive:control/current-url.txt --retries 2 >/dev/null 2>&1 \
+            || echo "::warning::Could not save the console URL pointer to Google Drive."
           {
             echo "## ARTEX console is up"
             echo ""
-            echo "Open: $TS_URL"
+            echo "Mode: \`$TS_MODE\`"
             echo ""
-            echo "The run ends after ${{ inputs.run_minutes }} minutes or when this workflow run is cancelled."
-            echo "State is saved to Google Drive every 10 minutes and on exit."
+            if [ "$SHOW_URL" != "true" ]; then
+              echo "The console URL is masked in the log and saved to \`control/current-url.txt\` in the Google Drive folder."
+            else
+              echo "Open: $TS_URL"
+            fi
+            echo ""
+            echo "The run ends after ${{ inputs.run_minutes }} minutes, when this run is cancelled, or when the artex-stop-save workflow asks it to stop."
+            echo "State is saved to Google Drive every ${{ inputs.checkpoint_interval_minutes }} minutes and on exit."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "ARTEX console: $TS_URL"
+          echo "ARTEX console is published ($TS_MODE)."
 
       - name: Keep the runner alive
         env:
           RUN_MINUTES: ${{ inputs.run_minutes }}
+          CKPT_MINUTES: ${{ inputs.checkpoint_interval_minutes }}
         run: |
           set -euo pipefail
-          case "$RUN_MINUTES" in
-            ''|*[!0-9]*) echo "::error::run_minutes must be a number"; exit 1 ;;
-          esac
-          if [ "$RUN_MINUTES" -lt 1 ]; then RUN_MINUTES=1; fi
-          if [ "$RUN_MINUTES" -gt 350 ]; then RUN_MINUTES=350; fi
-          end=$(( $(date +%s) + RUN_MINUTES * 60 ))
-          next_save=$(( $(date +%s) + 600 ))
+          run_start="$(cat /tmp/artex-run-start-ts 2>/dev/null || date +%s)"
+          now=$(date +%s)
+          end=$(( now + RUN_MINUTES * 60 ))
+          # Reserve 15 minutes before GitHub's 360 minute job limit for the final save.
+          hard_end=$(( run_start + 345 * 60 ))
+          if [ "$end" -gt "$hard_end" ]; then
+            echo "Capping the session end to leave time for the final save."
+            end=$hard_end
+          fi
+          next_save=$(( now + CKPT_MINUTES * 60 ))
+          last_stop_check=0
           trap 'echo "stop requested at $(date -u +%H:%M:%SZ)"; exit 0' TERM INT
           echo "ARTEX stays up until $(date -u -d "@$end" +%H:%M:%SZ)."
           while [ "$(date +%s)" -lt "$end" ]; do
             now=$(date +%s)
-            if [ "$now" -ge "$next_save" ]; then
-              bash .github/scripts/artex-state-save.sh || echo "::warning::periodic state save failed"
-              next_save=$(( now + 600 ))
+            # Check for the manual Stop & Save marker in Drive about every 30 seconds.
+            if [ $(( now - last_stop_check )) -ge 30 ]; then
+              last_stop_check=$now
+              if timeout 25 rclone lsf --files-only gdrive:control 2>/dev/null | grep -qx 'stop-requested'; then
+                echo "Stop signal found in Google Drive. Proceeding to the final save."
+                break
+              fi
+            fi
+            if [ "$now" -ge "$next_save" ] && [ $(( end - now )) -gt 1200 ]; then
+              ckpt_log="$RUNNER_TEMP/artex-checkpoint.log"
+              echo "[$(date -u +%H:%M:%SZ)] Saving a periodic state checkpoint..."
+              if timeout --kill-after=30 900 bash .github/scripts/artex-state-save.sh > "$ckpt_log" 2>&1; then
+                tail -n 2 "$ckpt_log" || true
+                timeout 60 rclone deletefile gdrive:control/last-save-error.txt >/dev/null 2>&1 || true
+              else
+                echo "::warning::Periodic state save failed; the session continues."
+                tail -n 20 "$ckpt_log" || true
+                timeout 60 rclone copyto "$ckpt_log" gdrive:control/last-save-error.txt --retries 2 >/dev/null 2>&1 || true
+              fi
+              next_save=$(( $(date +%s) + CKPT_MINUTES * 60 ))
             fi
             sleep 15
           done
 
       - name: Save ARTEX state to Google Drive
         if: always() && steps.checkout.outcome == 'success'
-        run: bash .github/scripts/artex-state-save.sh
+        run: |
+          set +e
+          run_start="$(cat /tmp/artex-run-start-ts 2>/dev/null || date +%s)"
+          job_deadline=$(( run_start + 356 * 60 ))
+          final_budget=$(( job_deadline - $(date +%s) ))
+          if [ "$final_budget" -lt 60 ]; then final_budget=60; fi
+          if [ "$final_budget" -gt 2400 ]; then final_budget=2400; fi
+          echo "Final save budget: ${final_budget}s"
+          # Stop publishing the console before shutdown.
+          sudo tailscale funnel reset >/dev/null 2>&1 || true
+          sudo tailscale serve reset >/dev/null 2>&1 || true
+          if [ ! -f /tmp/artex-restore-ok ]; then
+            echo "Skipping the final save because the restore did not complete cleanly."
+            exit 0
+          fi
+          # Stop ARTEX first so it cannot write while the database and files are copied.
+          docker compose stop -t 30 artex >/dev/null 2>&1 || true
+          docker compose stop -t 15 artex-runner >/dev/null 2>&1 || true
+          log="$RUNNER_TEMP/artex-final-save.log"
+          timeout --kill-after=30 "$final_budget" bash .github/scripts/artex-state-save.sh > "$log" 2>&1
+          rc=$?
+          if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+            remain=$(( job_deadline - $(date +%s) ))
+            if [ "$remain" -gt 120 ]; then
+              echo "Final save used its time budget (rc=$rc); retrying with ${remain}s left."
+              timeout --kill-after=30 $(( remain - 20 )) bash .github/scripts/artex-state-save.sh > "$log" 2>&1
+              rc=$?
+            fi
+          fi
+          tail -n 40 "$log" || true
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::Final save to Google Drive failed (rc=$rc). Earlier checkpoints remain in Drive."
+            timeout 60 rclone copyto "$log" gdrive:control/last-save-error.txt --retries 2 >/dev/null 2>&1 || true
+          else
+            timeout 60 rclone deletefile gdrive:control/stop-requested >/dev/null 2>&1 || true
+            timeout 60 rclone deletefile gdrive:control/last-save-error.txt >/dev/null 2>&1 || true
+          fi
+          # A failed final save must not hide a healthy session.
+          exit 0
 
       - name: Show ARTEX log tail
         if: always() && steps.checkout.outcome == 'success'
@@ -376,3 +631,4 @@ jobs:
           sudo tailscale serve reset || true
           sudo tailscale logout || true
           docker compose down || true
+          rm -rf "$BACKUP_DIR" || true

@@ -1,0 +1,70 @@
+name: artex-stop-save
+
+# Stop a live artex-tailnet-runner session early and save its state.
+# This workflow writes a stop marker to Google Drive. The live run checks the
+# marker about every 30 seconds, stops ARTEX, saves the final state, and exits.
+# Only the repository owner (or the Actions bot), on main, can run it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Short note stored with the stop request"
+        default: "manual-stop"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: artex-stop-save
+  cancel-in-progress: false
+
+jobs:
+  request-stop:
+    if: >-
+      github.repository == 'sgpt1906-ui/bug-hunter' &&
+      (github.actor == github.repository_owner || github.actor == 'github-actions[bot]') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RCLONE_CONFIG_GDRIVE_TYPE: drive
+      RCLONE_CONFIG_GDRIVE_SCOPE: drive
+      RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || vars.GDRIVE_FOLDER_ID }}
+      RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_CREDENTIALS: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - name: Check Drive secrets
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || vars.GDRIVE_FOLDER_ID }}
+        run: |
+          missing=0
+          for v in GDRIVE_SERVICE_ACCOUNT_JSON GDRIVE_FOLDER_ID; do
+            if [ -z "${!v:-}" ]; then
+              echo "::error::Missing $v. Add it under Settings -> Secrets and variables -> Actions."
+              missing=1
+            fi
+            case "${!v:-}" in
+              REPLACE_ME*) echo "::error::$v is still the placeholder value. Set its real value."; missing=1 ;;
+            esac
+          done
+          exit "$missing"
+
+      - name: Install rclone
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rclone
+
+      - name: Write stop marker to Google Drive
+        env:
+          STOP_REASON: ${{ inputs.reason }}
+        run: |
+          set -euo pipefail
+          marker="$RUNNER_TEMP/stop-requested"
+          printf 'reason: %s\nrequested_at: %s\nrequested_by: %s\n' \
+            "$STOP_REASON" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$GITHUB_ACTOR" > "$marker"
+          rclone copyto --retries 3 "$marker" gdrive:control/stop-requested
+          echo "Stop marker written to Google Drive."
+          echo "The live artex-tailnet-runner session will detect it within about 30 seconds, save state, and stop."
