@@ -2,7 +2,7 @@ name: artex-tailnet-runner
 
 # Starts an ephemeral ARTEX stack on a GitHub-hosted runner:
 #   * Tailscale: the runner joins the tailnet and publishes the ARTEX console
-#     with `tailscale serve` or `tailscale funnel`.
+#     on the tailnet over HTTP with `tailscale serve --http=80`.
 #   * Tools: every tool ARTEX uses (nuclei, httpx, subfinder, katana, ffuf,
 #     dalfox, sqlmap, bbot, Playwright/Chromium, nmap, hydra, ...) is baked into
 #     the images built from this checkout by Dockerfile and Dockerfile.worker.
@@ -78,14 +78,6 @@ on:
         description: "Allow starting with an empty database (no Drive restore, or no saved state yet)"
         default: false
         type: boolean
-      tailscale_mode:
-        description: "Tailscale exposure: serve-http (tailnet HTTP), serve (tailnet HTTPS), funnel (public HTTPS)"
-        default: "serve-http"
-        type: choice
-        options:
-          - serve-http
-          - serve
-          - funnel
       show_url_in_summary:
         description: "Print the console URL in the run summary (leave off on a public repo)"
         default: false
@@ -138,7 +130,6 @@ jobs:
           HACKERONE_API_TOKEN: ${{ secrets.HACKERONE_API_TOKEN }}
           RUN_MINUTES: ${{ inputs.run_minutes }}
           CKPT_MINUTES: ${{ inputs.checkpoint_interval_minutes }}
-          TS_MODE: ${{ inputs.tailscale_mode }}
         run: |
           date +%s > /tmp/artex-run-start-ts
           missing=0
@@ -165,10 +156,6 @@ jobs:
             *) if [ "$CKPT_MINUTES" -lt 1 ] || [ "$CKPT_MINUTES" -gt 120 ]; then
                  echo "::error::checkpoint_interval_minutes must be 1..120"; missing=1
                fi ;;
-          esac
-          case "$TS_MODE" in
-            serve-http|serve|funnel) ;;
-            *) echo "::error::tailscale_mode must be serve-http, serve or funnel"; missing=1 ;;
           esac
           # HackerOne access is optional: without it the hackerone tool reports "not configured".
           if [ -z "${HACKERONE_API_USERNAME:-}" ] || [ -z "${HACKERONE_API_TOKEN:-}" ] || \
@@ -479,7 +466,6 @@ jobs:
 
       - name: Publish the console on Tailscale
         env:
-          TS_MODE: ${{ inputs.tailscale_mode }}
           SHOW_URL: ${{ inputs.show_url_in_summary }}
         run: |
           set -euo pipefail
@@ -494,40 +480,14 @@ jobs:
             done
             return 1
           }
-          publish_https() {
-            sudo tailscale serve reset >/dev/null 2>&1 || true
-            sudo tailscale serve --bg "$UPSTREAM"
-            TS_URL="https://$TS_NAME"
-          }
-          publish_http() {
-            sudo tailscale serve reset >/dev/null 2>&1 || true
-            sudo tailscale serve --bg --http=80 "$UPSTREAM"
-            TS_URL="http://$TS_NAME"
-          }
-          case "$TS_MODE" in
-            serve-http)
-              if ! publish_http; then
-                echo "::error::tailscale serve --http=80 failed"
-                exit 1
-              fi
-              ;;
-            serve)
-              if ! publish_https; then
-                echo "Tailscale HTTPS serve failed; falling back to tailnet HTTP."
-                publish_http
-              elif ! wait_health "$TS_URL"; then
-                echo "Tailscale HTTPS URL did not answer (certificate or proxy issue); falling back to tailnet HTTP."
-                publish_http
-              fi
-              ;;
-            funnel)
-              sudo tailscale serve reset >/dev/null 2>&1 || true
-              sudo tailscale funnel --bg "$UPSTREAM"
-              TS_URL="https://$TS_NAME"
-              ;;
-          esac
+          sudo tailscale serve reset >/dev/null 2>&1 || true
+          if ! sudo tailscale serve --bg --http=80 "$UPSTREAM"; then
+            echo "::error::tailscale serve --http=80 failed"
+            exit 1
+          fi
+          TS_URL="http://$TS_NAME"
           if ! wait_health "$TS_URL"; then
-            echo "::error::Console URL did not answer after publishing (mode=$TS_MODE). Private URL withheld."
+            echo "::error::Console URL did not answer after publishing. Private URL withheld."
             sudo tailscale serve status 2>/dev/null | sed "s/$TS_NAME/<host>/g" || true
             exit 1
           fi
@@ -542,8 +502,6 @@ jobs:
           {
             echo "## ARTEX console is up"
             echo ""
-            echo "Mode: \`$TS_MODE\`"
-            echo ""
             if [ "$SHOW_URL" != "true" ]; then
               echo "The console URL is masked in the log and saved to \`control/current-url.txt\` in the Google Drive folder."
             else
@@ -553,7 +511,7 @@ jobs:
             echo "The run ends after ${{ inputs.run_minutes }} minutes, when this run is cancelled, or when the artex-stop-save workflow asks it to stop."
             echo "State is saved to Google Drive every ${{ inputs.checkpoint_interval_minutes }} minutes and on exit."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "ARTEX console is published ($TS_MODE)."
+          echo "ARTEX console is published on the tailnet (HTTP)."
 
       - name: Keep the runner alive
         env:
@@ -611,7 +569,6 @@ jobs:
           if [ "$final_budget" -gt 2400 ]; then final_budget=2400; fi
           echo "Final save budget: ${final_budget}s"
           # Stop publishing the console before shutdown.
-          sudo tailscale funnel reset >/dev/null 2>&1 || true
           sudo tailscale serve reset >/dev/null 2>&1 || true
           if [ ! -f /tmp/artex-restore-ok ]; then
             echo "Skipping the final save because the restore did not complete cleanly."
