@@ -32,7 +32,6 @@ jobs:
       RCLONE_CONFIG_GDRIVE_TYPE: drive
       RCLONE_CONFIG_GDRIVE_SCOPE: drive
       RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || vars.GDRIVE_FOLDER_ID }}
-      RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_CREDENTIALS: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
     steps:
       - name: Check Drive secrets
         env:
@@ -56,6 +55,53 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends rclone
+
+      - name: Configure rclone for Google Drive
+        env:
+          GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+          raw = os.environ.get("GDRIVE_CREDENTIALS", "").lstrip("\ufeff")
+          text = raw.lstrip(" \t\r\n")
+          path = os.path.join(os.environ["RUNNER_TEMP"], "gdrive-credentials")
+          env_path = os.environ["GITHUB_ENV"]
+          if text.startswith("{"):
+              try:
+                  json.loads(text)
+              except Exception:
+                  print("::error::GDRIVE_SERVICE_ACCOUNT_JSON is not valid JSON.")
+                  sys.exit(1)
+              setting = "RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_CREDENTIALS"
+              message = "Using the service account JSON key from GDRIVE_SERVICE_ACCOUNT_JSON."
+          elif re.search(r"(?m)^\s*\[[^\]]+\]\s*$", text):
+              sections = list(re.finditer(r"(?m)^\s*\[([^\]]+)\]\s*$", text))
+              names = [m.group(1).strip() for m in sections]
+              if "gdrive" not in names:
+                  drives = []
+                  for i, m in enumerate(sections):
+                      end = sections[i + 1].start() if i + 1 < len(sections) else len(text)
+                      block = text[m.start():end]
+                      if re.search(r"(?mi)^\s*type\s*=\s*drive\s*$", block):
+                          drives.append(block)
+                  if len(drives) != 1:
+                      print("::error::GDRIVE_SERVICE_ACCOUNT_JSON rclone config needs a [gdrive] remote, or exactly one type = drive remote.")
+                      sys.exit(1)
+                  alias = re.sub(r"(?m)^(\s*)\[[^\]]+\](\s*)$", r"\1[gdrive]\2", drives[0], count=1)
+                  raw = raw.rstrip() + "\n\n" + alias.strip() + "\n"
+              setting = "RCLONE_CONFIG"
+              message = "Using the full rclone config from GDRIVE_SERVICE_ACCOUNT_JSON."
+          else:
+              print("::error::GDRIVE_SERVICE_ACCOUNT_JSON must contain a full rclone config or a service account JSON key.")
+              sys.exit(1)
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(raw)
+          os.chmod(path, 0o600)
+          with open(env_path, "a", encoding="utf-8") as f:
+              f.write(f"{setting}={path}\n")
+          print(message)
+          PY
 
       - name: Write stop marker to Google Drive
         env:

@@ -11,8 +11,9 @@
 #
 # History copies are written before `latest`, so a failed upload never replaces
 # the last good `latest` copy. The script exits non-zero on any upload error.
-# The rclone remote comes from the RCLONE_CONFIG_GDRIVE_* environment variables
-# set by the workflow (service account JSON, root folder id).
+# The rclone remote comes from RCLONE_CONFIG or the RCLONE_CONFIG_GDRIVE_*
+# environment variables set by the workflow (full rclone config or service
+# account JSON, plus the root folder id).
 set -euo pipefail
 
 BACKUP_DIR="${BACKUP_DIR:-/tmp/artex-backup}"
