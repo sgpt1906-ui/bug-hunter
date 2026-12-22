@@ -79,16 +79,24 @@ jobs:
               sections = list(re.finditer(r"(?m)^\s*\[([^\]]+)\]\s*$", text))
               names = [m.group(1).strip() for m in sections]
               if "gdrive" not in names:
-                  drives = []
+                  chosen = None
                   for i, m in enumerate(sections):
                       end = sections[i + 1].start() if i + 1 < len(sections) else len(text)
-                      block = text[m.start():end]
-                      if re.search(r"(?mi)^\s*type\s*=\s*drive\s*$", block):
-                          drives.append(block)
-                  if len(drives) != 1:
-                      print("::error::GDRIVE_SERVICE_ACCOUNT_JSON rclone config needs a [gdrive] remote, or exactly one type = drive remote.")
-                      sys.exit(1)
-                  alias = re.sub(r"(?m)^(\s*)\[[^\]]+\](\s*)$", r"\1[gdrive]\2", drives[0], count=1)
+                      if m.group(1).strip() == "artex":
+                          chosen = text[m.start():end]
+                          break
+                  if chosen is None:
+                      drives = []
+                      for i, m in enumerate(sections):
+                          end = sections[i + 1].start() if i + 1 < len(sections) else len(text)
+                          block = text[m.start():end]
+                          if re.search(r"(?mi)^\s*type\s*=\s*drive\s*$", block):
+                              drives.append(block)
+                      if len(drives) != 1:
+                          print("::error::GDRIVE_SERVICE_ACCOUNT_JSON rclone config needs an [artex] or [gdrive] remote, or exactly one type = drive remote.")
+                          sys.exit(1)
+                      chosen = drives[0]
+                  alias = re.sub(r"(?m)^(\s*)\[[^\]]+\](\s*)$", r"\1[gdrive]\2", chosen, count=1)
                   raw = raw.rstrip() + "\n\n" + alias.strip() + "\n"
               setting = "RCLONE_CONFIG"
               message = "Using the full rclone config from GDRIVE_SERVICE_ACCOUNT_JSON."
