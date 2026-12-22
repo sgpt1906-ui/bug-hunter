@@ -1,0 +1,324 @@
+name: artex-tailnet-runner
+
+# Starts an ephemeral ARTEX stack on a GitHub-hosted runner:
+#   * Tailscale: the runner joins the tailnet and publishes the ARTEX console
+#     with `tailscale serve` (HTTPS on the runner's ts.net name).
+#   * Tools: every tool ARTEX uses (nuclei, httpx, subfinder, katana, ffuf,
+#     dalfox, sqlmap, bbot, Playwright/Chromium, nmap, hydra, ...) is baked into
+#     the images built from this checkout by Dockerfile and Dockerfile.worker.
+#   * Persistence: Google Drive (rclone) keeps data/, keys/, skills/, .env and a
+#     PostgreSQL dump. State is saved every 10 minutes, on exit and on
+#     cancellation, and is restored by the next run.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   TAILSCALE_AUTHKEY            Tailscale auth key: ephemeral, reusable, tagged
+#   GDRIVE_SERVICE_ACCOUNT_JSON  Google service account key JSON (Drive API on)
+#   GDRIVE_FOLDER_ID             secret or variable: Drive folder shared with
+#                                the service account (Editor)
+# Optional:
+#   ARTEX_ADMIN_PASSWORD         console password for a fresh database (>= 12 chars)
+#   ANTHROPIC_API_KEY, OPENAI_API_KEY, ARTEX_LLM_API_KEY (secrets)
+#   ARTEX_LLM_PROVIDER, ARTEX_LLM_MODEL, ARTEX_LLM_BASE_URL (variables)
+#   LLM values fill a fresh .env only when the .env key is empty. Profiles
+#   added in the console live in the database and come back with the restore.
+#
+# GitHub-hosted runners live at most 6 hours per job. run_minutes is capped at
+# 350. Start the workflow again to continue with the saved state.
+
+on:
+  workflow_dispatch:
+    inputs:
+      hostname:
+        description: "Tailscale machine name (console: https://<hostname>.<tailnet>.ts.net)"
+        default: "artex-runner"
+        type: string
+      run_minutes:
+        description: "Minutes to keep the runner up (1-350)"
+        default: "300"
+        type: string
+      restore:
+        description: "Restore the last ARTEX state from Google Drive"
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+# One runner at a time: two runners would take the same Tailscale name and
+# overwrite each other's state on Google Drive.
+concurrency:
+  group: artex-tailnet-runner
+  cancel-in-progress: false
+
+jobs:
+  artex:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BACKUP_DIR: /tmp/artex-backup
+      RESTORE: ${{ inputs.restore }}
+      RCLONE_CONFIG_GDRIVE_TYPE: drive
+      RCLONE_CONFIG_GDRIVE_SCOPE: drive
+      RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || vars.GDRIVE_FOLDER_ID }}
+      RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_CREDENTIALS: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - name: Check required secrets
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || vars.GDRIVE_FOLDER_ID }}
+        run: |
+          missing=0
+          for v in TAILSCALE_AUTHKEY GDRIVE_SERVICE_ACCOUNT_JSON GDRIVE_FOLDER_ID; do
+            if [ -z "${!v:-}" ]; then
+              echo "::error::Missing $v. Add it under Settings -> Secrets and variables -> Actions."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Checkout ARTEX
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /opt/az
+          sudo docker system prune -af --volumes || true
+          df -h /
+
+      - name: Install runner tools (Tailscale, rclone, zstd, buildx)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rclone zstd
+          if ! docker buildx version >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends docker-buildx-plugin
+          fi
+          curl -fsSL https://tailscale.com/install.sh | sh
+          docker --version
+          docker compose version
+          docker buildx version
+          rclone version | sed -n 1p
+          zstd --version
+          tailscale version
+
+      - name: Join tailnet
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          TS_HOSTNAME: ${{ inputs.hostname }}
+        run: |
+          set -euo pipefail
+          sudo tailscale up --authkey "$TS_AUTHKEY" --hostname "$TS_HOSTNAME" \
+            --accept-dns=false --timeout=120s
+          TS_NAME="$(tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//')"
+          echo "Tailscale node: $TS_NAME"
+          echo "TS_URL=https://$TS_NAME" >> "$GITHUB_ENV"
+
+      - name: Restore ARTEX state from Google Drive
+        if: ${{ inputs.restore }}
+        run: |
+          set -euo pipefail
+          RESTORE_DIR="$BACKUP_DIR/restore"
+          rm -rf "$RESTORE_DIR"
+          mkdir -p "$RESTORE_DIR"
+          if ! rclone copy "gdrive:latest" "$RESTORE_DIR" --fast-list --retries 3; then
+            echo "No saved state in Google Drive yet; starting clean."
+          fi
+          if [ -f "$RESTORE_DIR/state.tar.zst" ]; then
+            sudo tar -I zstd -xpf "$RESTORE_DIR/state.tar.zst" -C .
+            echo "Restored data/, keys/, skills/ and .env from Google Drive."
+          fi
+          if [ -f .env ]; then
+            sudo chown "$(id -u):$(id -g)" .env
+            chmod 600 .env
+          fi
+          ls -l "$RESTORE_DIR"
+
+      - name: Prepare .env
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ARTEX_LLM_API_KEY: ${{ secrets.ARTEX_LLM_API_KEY }}
+          ARTEX_LLM_PROVIDER: ${{ vars.ARTEX_LLM_PROVIDER }}
+          ARTEX_LLM_MODEL: ${{ vars.ARTEX_LLM_MODEL }}
+          ARTEX_LLM_BASE_URL: ${{ vars.ARTEX_LLM_BASE_URL }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/set_env.py" <<'PY'
+          import sys
+
+          key, val = sys.argv[1], sys.argv[2]
+          path = ".env"
+          out, found = [], False
+          for line in open(path).read().splitlines():
+              if line.startswith(key + "="):
+                  out.append(key + "=" + val)
+                  found = True
+              else:
+                  out.append(line)
+          if not found:
+              out.append(key + "=" + val)
+          open(path, "w").write("\n".join(out) + "\n")
+          PY
+          set_env() { python3 "$RUNNER_TEMP/set_env.py" "$1" "$2"; }
+          if [ ! -f .env ]; then
+            cp .env.example .env
+            set_env POSTGRES_PASSWORD "$(openssl rand -hex 24)"
+            set_env ARTEX_RUNNER_TOKEN "$(openssl rand -hex 32)"
+          fi
+          chmod 600 .env
+          # The console listens on loopback only; tailscale serve proxies to it.
+          set_env ARTEX_BIND_ADDR 127.0.0.1
+          # Fill LLM settings from repository secrets/variables while they are empty.
+          for key in ANTHROPIC_API_KEY OPENAI_API_KEY ARTEX_LLM_API_KEY ARTEX_LLM_PROVIDER ARTEX_LLM_MODEL ARTEX_LLM_BASE_URL; do
+            val="${!key:-}"
+            if [ -n "$val" ] && ! grep -q "^$key=.\+" .env; then
+              set_env "$key" "$val"
+            fi
+          done
+          set_env ARTEX_VERSION "$(git describe --tags --always)"
+          set_env ARTEX_REVISION "$(git rev-parse HEAD)"
+          echo ".env ready"
+
+      - name: Build ARTEX images with all bundled tools
+        run: |
+          set -euo pipefail
+          docker compose build artex artex-runner
+          docker compose --profile build-only build artex-worker artex-egress-proxy
+          docker image ls --format '{{.Repository}}:{{.Tag}}' \
+            artex artex-runner artex-worker artex-egress-proxy
+
+      - name: Start ARTEX and restore the database
+        run: |
+          set -euo pipefail
+          docker compose up -d postgres
+          for _ in $(seq 1 60); do
+            if docker compose exec -T postgres \
+              sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          DB_DUMP="$BACKUP_DIR/restore/db.sql.gz"
+          if [ "${RESTORE:-false}" = "true" ] && [ -f "$DB_DUMP" ]; then
+            gunzip -c "$DB_DUMP" | docker compose exec -T postgres \
+              sh -c 'exec psql -q -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+              >/dev/null
+            echo "Restored the PostgreSQL database."
+          else
+            echo "Starting with a fresh database."
+          fi
+          docker compose up -d
+          docker compose ps
+
+      - name: Wait for ARTEX and claim a fresh console
+        env:
+          ARTEX_ADMIN_PASSWORD: ${{ secrets.ARTEX_ADMIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ready=0
+          for _ in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8787/api/ready >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" != 1 ]; then
+            echo "::error::ARTEX did not become ready"
+            docker compose logs --tail=80 artex | sed '/Setup token/d'
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:8787/api/health; echo
+          status="$(curl -fsS http://127.0.0.1:8787/api/auth/status)"
+          echo "auth status: $status"
+          if printf '%s' "$status" | grep -q '"initialized":false'; then
+            token="$(docker compose logs artex 2>&1 | sed -n 's/.*Setup token for the \/setup page: //p' | tail -n 1 | tr -d '[:space:]')"
+            if [ -z "$token" ]; then
+              echo "::error::ARTEX is uninitialized and the setup token is not in the log"
+              exit 1
+            fi
+            echo "::add-mask::$token"
+            if [ -z "${ARTEX_ADMIN_PASSWORD:-}" ]; then
+              echo "::error::Fresh ARTEX database. Add the repository secret ARTEX_ADMIN_PASSWORD (at least 12 characters) so the workflow can claim the console."
+              exit 1
+            fi
+            SETUP_TOKEN="$token" python3 -c 'import json,os; print(json.dumps({"password": os.environ["ARTEX_ADMIN_PASSWORD"], "setup_token": os.environ["SETUP_TOKEN"]}))' > "$RUNNER_TEMP/auth-init.json"
+            code="$(curl -sS -o "$RUNNER_TEMP/auth-init.out" -w '%{http_code}' \
+              -X POST http://127.0.0.1:8787/api/auth/init \
+              -H 'Content-Type: application/json' \
+              --data-binary @"$RUNNER_TEMP/auth-init.json")"
+            rm -f "$RUNNER_TEMP/auth-init.json"
+            echo "console claim: HTTP $code"
+            if [ "$code" != 200 ]; then
+              sed 's/setup_token[^,}]*/setup_token=***/' "$RUNNER_TEMP/auth-init.out"
+              exit 1
+            fi
+            rm -f "$RUNNER_TEMP/auth-init.out"
+            echo "Console claimed with the ARTEX_ADMIN_PASSWORD secret."
+          else
+            echo "Console already initialized (restored database)."
+          fi
+
+      - name: Publish the console on Tailscale
+        run: |
+          set -euo pipefail
+          sudo tailscale serve --bg 8787
+          for _ in $(seq 1 20); do
+            if curl -fsS "$TS_URL/api/health" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 3
+          done
+          {
+            echo "## ARTEX console is up"
+            echo ""
+            echo "Open: $TS_URL"
+            echo ""
+            echo "The run ends after ${{ inputs.run_minutes }} minutes or when this workflow run is cancelled."
+            echo "State is saved to Google Drive every 10 minutes and on exit."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "ARTEX console: $TS_URL"
+
+      - name: Keep the runner alive
+        env:
+          RUN_MINUTES: ${{ inputs.run_minutes }}
+        run: |
+          set -euo pipefail
+          case "$RUN_MINUTES" in
+            ''|*[!0-9]*) echo "::error::run_minutes must be a number"; exit 1 ;;
+          esac
+          if [ "$RUN_MINUTES" -lt 1 ]; then RUN_MINUTES=1; fi
+          if [ "$RUN_MINUTES" -gt 350 ]; then RUN_MINUTES=350; fi
+          end=$(( $(date +%s) + RUN_MINUTES * 60 ))
+          next_save=$(( $(date +%s) + 600 ))
+          trap 'echo "stop requested at $(date -u +%H:%M:%SZ)"; exit 0' TERM INT
+          echo "ARTEX stays up until $(date -u -d "@$end" +%H:%M:%SZ)."
+          while [ "$(date +%s)" -lt "$end" ]; do
+            now=$(date +%s)
+            if [ "$now" -ge "$next_save" ]; then
+              bash .github/scripts/artex-state-save.sh || echo "::warning::periodic state save failed"
+              next_save=$(( now + 600 ))
+            fi
+            sleep 15
+          done
+
+      - name: Save ARTEX state to Google Drive
+        if: always() && steps.checkout.outcome == 'success'
+        run: bash .github/scripts/artex-state-save.sh
+
+      - name: Show ARTEX log tail
+        if: always() && steps.checkout.outcome == 'success'
+        run: docker compose logs --tail=40 artex 2>&1 | sed '/Setup token/d' || true
+
+      - name: Leave tailnet and stop the stack
+        if: always()
+        run: |
+          sudo tailscale serve reset || true
+          sudo tailscale logout || true
+          docker compose down || true
